@@ -8,11 +8,12 @@ import { CreateWalletDto } from './dto/create-wallet.dto';
 import { UpdateWalletDto } from './dto/update-wallet.dto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Wallet, walletStatus } from './entities/wallet.entity';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { User } from 'src/users/entities/user.entity';
 import { UsersService } from 'src/users/users.service';
 import { TransactionService } from 'src/transaction/transaction.service';
 import {
+  Transaction,
   transactionStatus,
   transactionType,
 } from 'src/transaction/entities/transaction.entity';
@@ -25,6 +26,7 @@ export class WalletService {
   constructor(
     @InjectRepository(Wallet)
     private readonly repo: Repository<Wallet>,
+    private readonly dataSource: DataSource,
     private readonly userService: UsersService,
     private readonly transactionService: TransactionService,
   ) {}
@@ -57,114 +59,147 @@ export class WalletService {
 
   async fundWallet(dto: FundWalletDto) {
     if (dto.amount <= 0) {
-      throw new BadRequestException('amount must be gretaer than zero');
+      throw new BadRequestException('amount must be greater than zero');
     }
 
-    const wallet = await this.repo.findOne({
-      where: {
-        id: dto.walletId,
-      },
-    });
-    if (!wallet) throw new NotFoundException('wallet not found');
+    const existingTx = await this.transactionService.findByReference(
+      dto.reference,
+    );
 
-    if (wallet.status !== walletStatus.ACTIVE) {
-      throw new BadRequestException('wallet is not active');
+    if (existingTx) {
+      throw new BadRequestException('Duplicate transaction reference');
     }
 
-    try {
+    return await this.dataSource.transaction(async (manager) => {
+      const walletRepo = manager.getRepository(Wallet);
+
+      const wallet = await walletRepo.findOne({
+        where: { id: dto.walletId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!wallet) throw new NotFoundException('wallet not found');
+
+      if (wallet.status !== walletStatus.ACTIVE) {
+        throw new BadRequestException('wallet is not active');
+      }
+
       wallet.balance = Number(wallet.balance) + dto.amount;
-      await this.repo.save(wallet);
+
+      await walletRepo.save(wallet);
 
       await this.transactionService.create({
         wallet,
         amount: dto.amount,
         type: transactionType.FUND,
         status: transactionStatus.SUCCESSFUL,
+        reference: dto.reference,
         description: 'wallet funding',
       });
 
       return {
         message: 'wallet funded successfully',
         balance: wallet.balance,
-        date: wallet.createdAt,
       };
-    } catch (error) {
-      console.log(error);
-      throw new BadRequestException('Failed to fund wallet. Please try again.');
-    }
+    });
   }
 
   async transfer(dto: TransferDto) {
     if (dto.fromWalletId === dto.toWalletId) {
-      throw new BadRequestException('you can not transfer to the same wallet');
-    }
-
-    const sender = await this.repo.findOne({
-      where: {
-        id: dto.fromWalletId,
-      },
-      relations: ['user'],
-    });
-
-    const receiver = await this.repo.findOne({
-      where: {
-        id: dto.toWalletId,
-      },
-      relations: ['user'],
-    });
-
-    if (!sender || !receiver) {
-      throw new NotFoundException('sender/receiver wallet not found');
+      throw new BadRequestException('you cannot transfer to the same wallet');
     }
 
     if (dto.amount <= 0) {
       throw new BadRequestException('amount must be greater than zero');
     }
 
-    if (Number(sender.balance) < dto.amount) {
-      throw new BadRequestException('insufficient funds');
+    const existingTx = await this.transactionService.findByReference(
+      dto.reference,
+    );
+
+    if (existingTx) {
+      throw new BadRequestException('Duplicate transaction reference');
     }
 
-    if (sender.status !== walletStatus.ACTIVE) {
-      throw new BadRequestException('sender wallet is not active');
-    }
+    return await this.dataSource.transaction(async (manager) => {
+      const walletRepo = manager.getRepository(Wallet);
+      const transactionRepo = manager.getRepository(Transaction);
 
-    if (receiver.status !== walletStatus.ACTIVE) {
-      throw new BadRequestException('receiver wallet is not active');
-    }
+      const sender = await walletRepo.findOne({
+        where: { id: dto.fromWalletId },
+        relations: ['user'],
+        lock: { mode: 'pessimistic_write' },
+      });
 
-    try {
+      const receiver = await walletRepo.findOne({
+        where: { id: dto.toWalletId },
+        relations: ['user'],
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!sender || !receiver) {
+        throw new NotFoundException('sender/receiver wallet not found');
+      }
+
+      if (sender.status !== walletStatus.ACTIVE) {
+        throw new BadRequestException('sender wallet is not active');
+      }
+
+      if (receiver.status !== walletStatus.ACTIVE) {
+        throw new BadRequestException('receiver wallet is not active');
+      }
+
+      if (Number(sender.balance) < dto.amount) {
+        throw new BadRequestException('insufficient funds');
+      }
+
       sender.balance = Number(sender.balance) - dto.amount;
       receiver.balance = Number(receiver.balance) + dto.amount;
 
-      await this.repo.save(sender);
-      await this.repo.save(receiver);
+      await walletRepo.save([sender, receiver]);
 
-      const txOut = await this.transactionService.create({
+      // await this.transactionService.create({
+      //   wallet: sender,
+      //   amount: dto.amount,
+      //   type: transactionType.DEBIT,
+      //   status: transactionStatus.SUCCESSFUL,
+      //   reference: dto.reference,
+      //   description: `Transferred to wallet ${dto.toWalletId}`,
+      // });
+
+      // await this.transactionService.create({
+      //   wallet: receiver,
+      //   amount: dto.amount,
+      //   type: transactionType.CREDIT,
+      //   status: transactionStatus.SUCCESSFUL,
+      //   reference: dto.reference + '_credit',
+      //   description: `Received from wallet ${dto.fromWalletId}`,
+      // });
+
+      await transactionRepo.save({
         wallet: sender,
-        amount: dto.amount,
+        amount: dto.amount.toString(),
         type: transactionType.DEBIT,
         status: transactionStatus.SUCCESSFUL,
+        reference: dto.reference,
         description: `Transferred to wallet ${dto.toWalletId}`,
       });
 
-      const txIn = await this.transactionService.create({
+      await transactionRepo.save({
         wallet: receiver,
-        amount: dto.amount,
+        amount: dto.amount.toString(),
         type: transactionType.CREDIT,
         status: transactionStatus.SUCCESSFUL,
+        reference: dto.reference + '_credit',
         description: `Received from wallet ${dto.fromWalletId}`,
       });
 
       return {
-        message: `Successfully transferred ${dto.amount} from ${sender.user.username} wallet to ${receiver.user.username} wallet`,
+        message: `Successfully transferred ${dto.amount} from ${sender.user.username} to ${receiver.user.username}`,
         senderBalance: sender.balance,
         receiverBalance: receiver.balance,
       };
-    } catch (error) {
-      console.log(error);
-      throw new BadRequestException('Transaction failed. Please try again.');
-    }
+    });
   }
 
   async freezeWallet(walletId: number, user: User) {
@@ -185,7 +220,7 @@ export class WalletService {
     return await this.repo.save(wallet);
   }
 
-  async activeteWallet(walletId: number, user: User) {
+  async activateWallet(walletId: number, user: User) {
     const wallet = await this.repo.findOne({
       where: {
         id: walletId,

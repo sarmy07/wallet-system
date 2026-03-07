@@ -37,6 +37,9 @@ export class Transaction {
   @Column()
   description: string;
 
+  @Column({ unique: true })
+  reference: string;
+
   @ManyToOne(() => User)
   user: User;
 

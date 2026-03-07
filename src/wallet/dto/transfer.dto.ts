@@ -1,4 +1,4 @@
-import { IsNumber, IsPositive } from 'class-validator';
+import { IsNumber, IsPositive, IsString } from 'class-validator';
 
 export class TransferDto {
   @IsNumber()
@@ -10,4 +10,7 @@ export class TransferDto {
 
   @IsNumber()
   toWalletId: number;
+
+  @IsString()
+  reference: string;
 }

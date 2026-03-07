@@ -24,6 +24,14 @@ export class TransactionService {
     return `This action returns a #${id} transaction`;
   }
 
+  async findByReference(reference: string) {
+    return await this.repo.findOne({
+      where: {
+        reference,
+      },
+    });
+  }
+
   update(id: number, updateTransactionDto: UpdateTransactionDto) {
     return `This action updates a #${id} transaction`;
   }

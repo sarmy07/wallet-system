@@ -6,4 +6,7 @@ export class FundWalletDto {
 
   @IsNumber()
   walletId: number;
+
+  @IsString()
+  reference: string;
 }
